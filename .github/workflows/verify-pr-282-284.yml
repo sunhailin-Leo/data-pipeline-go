@@ -1,0 +1,67 @@
+name: Verify data-pipeline-go PRs 282 and 284
+on:
+  push:
+    branches: [ci/verify-pr-282-284-20261215]
+    paths: ['.github/workflows/verify-pr-282-284.yml']
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  codeql-282:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 4a418467493a5ad6ce64617f5455d6293526c2ad
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = 4a418467493a5ad6ce64617f5455d6293526c2ad
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: github/codeql-action/init@v4.39.6
+        with:
+          languages: go
+      - uses: github/codeql-action/autobuild@v4.39.6
+      - uses: github/codeql-action/analyze@v4.39.6
+        with:
+          category: '/language:go'
+          upload: never
+          output: ${{ runner.temp }}/pr282-sarif
+      - shell: bash
+        run: |
+          test -s "$RUNNER_TEMP/pr282-sarif/go.sarif"
+          jq -e '.runs | length > 0' "$RUNNER_TEMP/pr282-sarif/go.sarif"
+          jq '[.runs[].results | length] | add' "$RUNNER_TEMP/pr282-sarif/go.sarif"
+
+  docker-284:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: e9499b56231a4ecc27b7beffc324c8bc5be2a341
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = e9499b56231a4ecc27b7beffc324c8bc5be2a341
+          docker build --pull --progress=plain -t data-pipeline-pr284:verify . 2>&1 | tee "$RUNNER_TEMP/docker-build.log"
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' data-pipeline-pr284:verify
+          jq -e '.streams |= map(.enable = false)' example/kafka_to_http.json > "$RUNNER_TEMP/pr284-smoke.json"
+          cid="$(docker run -d --network none -e CONFIG_SRC=local -e LOCAL_PATH=/smoke.json -v "$RUNNER_TEMP/pr284-smoke.json:/smoke.json:ro" data-pipeline-pr284:verify)"
+          trap 'docker logs "$cid" || true; docker stop -t 5 "$cid" || true; docker rm -f "$cid" || true' EXIT
+          for i in {1..30}; do
+            if docker exec "$cid" wget -qO- http://127.0.0.1:8080/metrics > "$RUNNER_TEMP/pr284-metrics"; then
+              grep -qm 1 '^# ' "$RUNNER_TEMP/pr284-metrics"
+              echo 'Metrics smoke passed on 127.0.0.1:8080'
+              exit 0
+            fi
+            test "$(docker inspect --format '{{.State.Running}}' "$cid")" = true
+            sleep 1
+          done
+          exit 1
