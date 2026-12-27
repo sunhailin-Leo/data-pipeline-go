@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -28,6 +29,8 @@ type ClickhouseSinkHandler struct {
 	ckDriver          driver.Conn
 	sinkClickhouseCfg config.ClickhouseSinkConfig
 	ticker            *time.Ticker
+	writeOnce         sync.Once
+	closeOnce         sync.Once
 }
 
 // SinkName return Clickhouse sink name
@@ -37,6 +40,24 @@ func (c *ClickhouseSinkHandler) SinkName() string {
 
 // WriteData write Clickhouse data
 func (c *ClickhouseSinkHandler) WriteData() {
+	c.writeOnce.Do(c.writeData)
+}
+
+func (c *ClickhouseSinkHandler) writeData() {
+	if c.ticker != nil {
+		defer c.ticker.Stop()
+	}
+	if c.ckDriver == nil {
+		logger.Logger.Error(utils.LogServiceName +
+			"[Clickhouse-Sink][Current config: " + c.SinkAliasName + "]Clickhouse connection already closed or unconfigured!")
+		return
+	}
+	defer func() {
+		if err := c.ckDriver.Close(); err != nil {
+			logger.Logger.Error(utils.LogServiceName +
+				"[Clickhouse-Sink][Current config: " + c.SinkAliasName + "]Clickhouse close error! Reason: " + err.Error())
+		}
+	}()
 	logger.Logger.Info(utils.LogServiceName +
 		"[Clickhouse-Sink][Current config: " + c.SinkAliasName + "]start waiting data writing...")
 
@@ -71,12 +92,6 @@ func (c *ClickhouseSinkHandler) WriteData() {
 	}
 
 	for {
-		if c.ckDriver == nil {
-			logger.Logger.Error(utils.LogServiceName +
-				"[Clickhouse-Sink][Current config: " + c.SinkAliasName + "]Clickhouse connection already closed or unconfigured!")
-			return
-		}
-
 		select {
 		case <-c.ticker.C:
 			logger.Logger.Debug(utils.LogServiceName + "[Clickhouse-Sink][Current config: " + c.SinkAliasName + "]timing of data submission...")
@@ -87,8 +102,14 @@ func (c *ClickhouseSinkHandler) WriteData() {
 					"[Clickhouse-Sink][Current config: " + c.SinkAliasName + "]batch is empty! batchCounter: " + strconv.Itoa(batchCounter))
 			}
 		case row, ok := <-c.GetFromTransformChan():
-			if !ok || row == nil {
-				break
+			if !ok {
+				if batch != nil {
+					flushToDatabase(batch)
+				}
+				return
+			}
+			if row == nil {
+				continue
 			}
 			c.Metrics.OnSinkInput(c.StreamName, c.SinkAliasName)
 
@@ -169,15 +190,12 @@ func (c *ClickhouseSinkHandler) InitSink() {
 	logger.Logger.Info(utils.LogServiceName + "[Clickhouse-Sink][Current config: " + c.SinkAliasName + "]Clickhouse sink initialize successful!")
 }
 
-// CloseSink close Clickhouse connection
+// CloseSink drains the input and flushes the final ClickHouse batch before
+// closing the connection. As with BaseSink.Close, callers must stop sending first.
 func (c *ClickhouseSinkHandler) CloseSink() {
-	if c.ckDriver != nil {
-		_ = c.ckDriver.Close()
-	}
-	if c.ticker != nil {
-		c.ticker.Stop()
-	}
-	c.Close()
+	c.closeOnce.Do(c.Close)
+	// Wait for the writer, or run it here if the worker has not started.
+	c.WriteData()
 }
 
 // NewClickhouseSink create Clickhouse Sink
